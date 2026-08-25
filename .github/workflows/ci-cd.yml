@@ -1,0 +1,222 @@
+name: CI and CD
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE_NAME: ghcr.io/triplerush/notify-relay
+
+jobs:
+  quality:
+    name: Quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: "0.11.16"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install 3.12
+
+      - name: Synchronize dependencies
+        run: uv sync --locked
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Check formatting
+        run: uv run ruff format --check .
+
+      - name: Type check
+        run: uv run mypy src tests
+
+      - name: Test
+        run: uv run pytest
+
+      - name: Validate deployment shell
+        run: bash -n scripts/deploy-remote.sh
+
+  build:
+    name: Build and publish image
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs:
+      - quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_digest: ${{ steps.publish_image.outputs.digest }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Authenticate to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
+
+      - name: Build and publish image
+        id: publish_image
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:main
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+  deploy:
+    name: Deploy production
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs:
+      - build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    environment:
+      name: production
+      url: https://notify.triplerush.tech
+    env:
+      VPS_HOST: ${{ vars.VPS_HOST }}
+      VPS_PORT: ${{ vars.VPS_PORT }}
+      VPS_USER: ${{ vars.VPS_USER }}
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+      IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Validate deployment variables
+        run: |
+          set -Eeuo pipefail
+          [[ "${VPS_HOST}" =~ ^[A-Za-z0-9.-]+$ ]]
+          [[ "${VPS_PORT}" =~ ^[0-9]+$ ]]
+          [[ "${VPS_USER}" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          [[ "${DEPLOY_PATH}" =~ ^/[A-Za-z0-9._/-]+$ ]]
+
+      - name: Configure verified SSH access
+        env:
+          VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          [[ -n "${VPS_SSH_PRIVATE_KEY}" ]]
+          [[ -n "${VPS_KNOWN_HOSTS}" ]]
+          install -d -m 700 "${HOME}/.ssh"
+          printf '%s\n' "${VPS_SSH_PRIVATE_KEY}" > "${HOME}/.ssh/id_ed25519"
+          printf '%s\n' "${VPS_KNOWN_HOSTS}" > "${HOME}/.ssh/known_hosts"
+          chmod 600 "${HOME}/.ssh/id_ed25519" "${HOME}/.ssh/known_hosts"
+          {
+            printf 'Host notify-vps\n'
+            printf '  HostName %s\n' "${VPS_HOST}"
+            printf '  Port %s\n' "${VPS_PORT}"
+            printf '  User %s\n' "${VPS_USER}"
+            printf '  IdentityFile %s/.ssh/id_ed25519\n' "${HOME}"
+            printf '  IdentitiesOnly yes\n'
+            printf '  StrictHostKeyChecking yes\n'
+            printf '  UserKnownHostsFile %s/.ssh/known_hosts\n' "${HOME}"
+            printf '  BatchMode yes\n'
+            printf '  LogLevel ERROR\n'
+          } > "${HOME}/.ssh/config"
+          chmod 600 "${HOME}/.ssh/config"
+          ssh notify-vps true
+
+      - name: Render production environment
+        env:
+          NOTIFY_API_KEY: ${{ secrets.NOTIFY_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -Eeuo pipefail
+          [[ "${NOTIFY_API_KEY}" =~ ^[A-Za-z0-9_-]{32,256}$ ]]
+          [[ "${TELEGRAM_BOT_TOKEN}" =~ ^[0-9]+:[A-Za-z0-9_-]{20,}$ ]]
+          [[ "${TELEGRAM_CHAT_ID}" =~ ^-?[0-9]+$ ]]
+          [[ "${IMAGE_DIGEST}" =~ ^sha256:[a-f0-9]{64}$ ]]
+          umask 077
+          {
+            printf 'NOTIFY_IMAGE=%s@%s\n' "${IMAGE_NAME}" "${IMAGE_DIGEST}"
+            printf 'APP__ENVIRONMENT=production\n'
+            printf 'APP__LOG_LEVEL=INFO\n'
+            printf 'APP__HOST=0.0.0.0\n'
+            printf 'APP__PORT=8000\n'
+            printf 'SECURITY__API_KEY=%s\n' "${NOTIFY_API_KEY}"
+            printf 'TELEGRAM__BOT_TOKEN=%s\n' "${TELEGRAM_BOT_TOKEN}"
+            printf 'TELEGRAM__CHAT_ID=%s\n' "${TELEGRAM_CHAT_ID}"
+            printf 'TELEGRAM__API_BASE_URL=https://api.telegram.org\n'
+            printf 'TELEGRAM__TIMEOUT_SECONDS=10\n'
+            printf 'NOTIFICATIONS__MAX_VISIBLE_CHARACTERS=4096\n'
+            printf 'NOTIFICATIONS__DISABLE_WEB_PAGE_PREVIEW=true\n'
+            printf 'RATE_LIMIT__CAPACITY=3\n'
+            printf 'RATE_LIMIT__REFILL_PER_MINUTE=30\n'
+            printf 'RATE_LIMIT__MAX_BUCKETS=1000\n'
+            printf 'RATE_LIMIT__STALE_AFTER_SECONDS=3600\n'
+          } > .deploy.env
+
+      - name: Upload release definition
+        run: |
+          set -Eeuo pipefail
+          printf '%s\n' "${DEPLOY_PATH}" | ssh notify-vps 'set -Eeuo pipefail; IFS= read -r deploy_path; install -d -m 700 "${deploy_path}"'
+          scp .deploy.env "notify-vps:${DEPLOY_PATH}/.env.next"
+          scp compose.production.yaml "notify-vps:${DEPLOY_PATH}/compose.yaml.next"
+          scp scripts/deploy-remote.sh "notify-vps:${DEPLOY_PATH}/deploy-remote.sh.next"
+          printf '%s\n' "${DEPLOY_PATH}" | ssh notify-vps 'set -Eeuo pipefail; IFS= read -r deploy_path; chmod 700 "${deploy_path}/deploy-remote.sh.next"; mv "${deploy_path}/deploy-remote.sh.next" "${deploy_path}/deploy-remote.sh"'
+
+      - name: Authenticate server to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          GHCR_USERNAME: ${{ github.actor }}
+        run: |
+          set -Eeuo pipefail
+          {
+            printf '%s\n' "${GHCR_USERNAME}"
+            printf '%s' "${GHCR_TOKEN}"
+          } | ssh notify-vps 'set -Eeuo pipefail; IFS= read -r ghcr_username; docker login ghcr.io --username "${ghcr_username}" --password-stdin'
+
+      - name: Deploy and verify health
+        run: |
+          set -Eeuo pipefail
+          printf '%s\n' "${DEPLOY_PATH}" | ssh notify-vps 'set -Eeuo pipefail; IFS= read -r deploy_path; "${deploy_path}/deploy-remote.sh" "${deploy_path}"'
+
+      - name: Remove temporary credentials
+        if: always()
+        continue-on-error: true
+        run: |
+          ssh notify-vps docker logout ghcr.io
+          rm -f .deploy.env "${HOME}/.ssh/id_ed25519"

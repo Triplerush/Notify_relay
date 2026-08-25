@@ -1,9 +1,7 @@
-# Secrets and local configuration
 .env
 .env.*
 !.env.example
 
-# Python
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -11,18 +9,16 @@ __pycache__/
 venv/
 env/
 
-# Tooling and test output
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .coverage
 htmlcov/
 
-# IDE and OS files
 .idea/
 .vscode/
 .DS_Store
 
-# Local runtime data
 logs/
 tmp/
+.deploy.env
